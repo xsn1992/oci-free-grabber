@@ -64,7 +64,7 @@ jobs:
           python oci_launch_retry.py \
             --interval 38 \
             --attempts 6 \
-            --max-runtime 170 \
+            --max-runtime 140 \
             --shape VM.Standard.A1.Flex \
             --ocpus 2 \
             --memory 12 \
