@@ -48,7 +48,7 @@ ssh -i keys/free-arm.key ubuntu@<公网IP>
 | 项目 | 值 |
 | --- | --- |
 | 定时 | `*/5 * * * *`（UTC，每 5 分钟） |
-| 每轮尝试 | 4 次，间隔 40 秒 |
+| 每轮尝试 | 7 次，间隔 38 秒（约 4.5 分钟，几乎无空档） |
 | 规格 | `VM.Standard.A1.Flex`，2 OCPU / 12 GB |
 | 系统 | Canonical Ubuntu 24.04 |
 | 引导卷 | 50 GB / 120 VPU（超高性能） |
