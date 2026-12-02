@@ -114,10 +114,32 @@ jobs:
             sleep $((n * 15))
           done
           if [ "$http" != "204" ]; then
-            echo "::warning::看门狗拉起失败，下一轮检查会再试"
+            echo "revive_failed=true" >> "$GITHUB_OUTPUT"
+            echo "::warning::看门狗拉起主链连续 3 次失败，已发邮件告警"
           fi
 
+      - name: Email revive failure
+        if: steps.check.outputs.revive_failed == 'true'
+        env:
+          MAIL_SMTP_SERVER: ${{ secrets.MAIL_SMTP_SERVER }}
+          MAIL_SMTP_PORT: ${{ secrets.MAIL_SMTP_PORT }}
+          MAIL_SENDER: ${{ secrets.MAIL_SENDER }}
+          MAIL_RECEIVER: ${{ secrets.MAIL_RECEIVER }}
+          MAIL_AUTH_CODE: ${{ secrets.MAIL_AUTH_CODE }}
+        run: |
+          body=$(printf '%s\n' \
+            '看门狗检测到主抢机链路超过 25 分钟没有新运行，尝试重新启用并拉起，但连续 3 次失败。' \
+            '' \
+            "运行页面：${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}" \
+            '' \
+            '请到 GitHub Actions 页面检查 grab.yml 工作流状态与 Actions 权限。' \
+            '看门狗下一轮检查会继续尝试恢复。' \
+            '' \
+            '本邮件由 GitHub Actions 自动发出。')
+          python notify_failure.py --subject "【告警】看门狗重启抢机链路失败（已重试3次）" --body "$body"
+
       - name: Chain next watchdog round
+        id: watchchain
         if: steps.check.outputs.stop != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
@@ -137,5 +159,25 @@ jobs:
             sleep $((n * 15))
           done
           if [ "$http" != "204" ]; then
-            echo "::warning::看门狗续链失败"
+            echo "chain_failed=true" >> "$GITHUB_OUTPUT"
+            echo "::warning::看门狗续链连续 3 次失败，已发邮件告警"
           fi
+
+      - name: Email watchdog chain failure
+        if: steps.watchchain.outputs.chain_failed == 'true'
+        env:
+          MAIL_SMTP_SERVER: ${{ secrets.MAIL_SMTP_SERVER }}
+          MAIL_SMTP_PORT: ${{ secrets.MAIL_SMTP_PORT }}
+          MAIL_SENDER: ${{ secrets.MAIL_SENDER }}
+          MAIL_RECEIVER: ${{ secrets.MAIL_RECEIVER }}
+          MAIL_AUTH_CODE: ${{ secrets.MAIL_AUTH_CODE }}
+        run: |
+          body=$(printf '%s\n' \
+            '看门狗无法派发下一轮自我检查，意味着自动恢复能力已中断。' \
+            '' \
+            "运行页面：${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}" \
+            '' \
+            '请到 GitHub Actions 页面检查 watchdog.yml 工作流是否被停用，必要时手动重新启用并触发一次。' \
+            '' \
+            '本邮件由 GitHub Actions 自动发出。')
+          python notify_failure.py --subject "【告警】看门狗自身续链失败" --body "$body"
