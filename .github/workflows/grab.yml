@@ -98,15 +98,16 @@ jobs:
         run: |
           ip=$(python -c "import json;print(json.load(open('launch_result.json'))['public_ip'] or '')" 2>/dev/null || echo '')
           oid=$(python -c "import json;print(json.load(open('launch_result.json'))['id'])" 2>/dev/null || echo '')
+          body=$(printf '%s\n' \
+            "实例 OCID: ${oid}" \
+            "公网 IP: ${ip}" \
+            "" \
+            "登录命令: ssh -i keys/free-arm.key ubuntu@${ip}" \
+            "" \
+            "私钥不在仓库里（仓库是公开的），请使用你本地保存的 keys/free-arm.key。")
           gh issue create \
-            --title "✅ 免费实例已就绪 $(date -u +%F)" \
-            --body "实例 OCID：\`${oid}\`
-公网 IP：\`${ip}\`
-
-登录：\`ssh -i keys/free-arm.key ubuntu@${ip}\`
-
-> 私钥不在仓库里（仓库是公开的），请使用你本地保存的 \`keys/free-arm.key\`。" \
-            || echo "创建 issue 失败（不影响实例）"
+            --title "免费实例已就绪 $(date -u +%F)" \
+            --body "$body" || echo "创建 issue 失败（不影响实例）"
 
       - name: Keep scheduled workflow alive
         if: github.event_name == 'schedule'
