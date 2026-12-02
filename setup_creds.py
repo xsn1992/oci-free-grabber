@@ -144,7 +144,10 @@ def main():
         oci.config.validate_config(cfg)
         ident = oci.identity.IdentityClient(cfg)
         me = ident.get_user(cfg["user"]).data
-        print("凭据自检通过：{}（{}）".format(me.name, me.id))
+        # 公开仓库的 Actions 日志所有人可见，用户 OCID 只打印打码形式
+        uid = me.id or ""
+        masked_uid = "{}…{}".format(uid[:18], uid[-6:]) if len(uid) > 26 else uid
+        print("凭据自检通过：{}（{}）".format(me.name, masked_uid))
         regions = oci.identity.IdentityClient(cfg).list_region_subscriptions(cfg["tenancy"]).data
         print("已订阅区域：{}".format(", ".join(r.region_name for r in regions)))
     except Exception as exc:  # noqa: BLE001
