@@ -64,13 +64,14 @@ jobs:
       - name: Prepare network
         id: net
         run: |
-          set -o pipefail
-          out=$(python bootstrap_vcn.py 2>&1 | tee /dev/stderr)
-          subnet=$(printf '%s\n' "$out" | sed -n 's/^SUBNET_ID=//p' | tail -n 1 | tr -d '\r')
+          python bootstrap_vcn.py
+          # 完整 OCID 走本地文件传递，公开日志里只出现打码值
+          subnet=$(tr -d '\r\n' < .subnet_id 2>/dev/null || true)
           if [ -z "$subnet" ]; then
             echo "::error::没有拿到子网 OCID，无法创建实例"
             exit 1
           fi
+          echo "::add-mask::$subnet"
           echo "subnet_id=$subnet" >> "$GITHUB_OUTPUT"
 
       # 不传 --ssh-key，脚本为这一轮现场生成一对全新密钥；
