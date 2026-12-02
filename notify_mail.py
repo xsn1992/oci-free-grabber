@@ -33,6 +33,27 @@ def log(msg):
     print(msg, flush=True)
 
 
+def resolve_path(path, base_dir):
+    """把结果文件里的路径解析成真实可读路径。
+
+    依次尝试：原样 -> 相对 base_dir -> 相对当前目录 -> 同目录下取 basename。
+    这样无论脚本在哪个工作目录运行，都不会因为相对路径丢掉私钥。
+    """
+    if not path:
+        return ""
+    candidates = [
+        path,
+        os.path.join(base_dir, path),
+        os.path.join(os.getcwd(), path),
+        os.path.join(base_dir, os.path.basename(path)),
+        os.path.join(os.getcwd(), os.path.basename(path)),
+    ]
+    for cand in candidates:
+        if cand and os.path.isfile(cand):
+            return cand
+    return path
+
+
 def read_text(path):
     if not path:
         return ""
@@ -66,8 +87,9 @@ def main():
     with open(RESULT_FILE, "r", encoding="utf-8") as fh:
         d = json.load(fh)
 
-    priv_path = d.get("ssh_private_key") or ""
-    pub_path = d.get("ssh_public_key") or ""
+    base_dir = os.path.dirname(os.path.abspath(RESULT_FILE))
+    priv_path = resolve_path(d.get("ssh_private_key") or "", base_dir)
+    pub_path = resolve_path(d.get("ssh_public_key") or "", base_dir)
     priv_text = read_text(priv_path)
     pub_text = read_text(pub_path)
 
