@@ -232,6 +232,7 @@ jobs:
       #   3. 抢到（退出码 0）不链式触发，循环自然停止
       # ───────────────────────────────────────────────────────────
       - name: Chain next round
+        id: chain
         if: always() && steps.grab.outputs.exit_code != '0'
         env:
           GH_TOKEN: ${{ github.token }}
@@ -270,6 +271,27 @@ jobs:
             sleep $((attempt * 15))
           done
           if [ "$http" != "204" ]; then
-            echo "::warning::链式触发连续 3 次失败，等待外部看门狗重新拉起"
+            echo "failed=true" >> "$GITHUB_OUTPUT"
+            echo "::warning::链式触发连续 3 次失败，等待云端看门狗重新拉起，并已发邮件告警"
             cat /tmp/chain.json || true
           fi
+
+      - name: Email chain restart failure
+        if: steps.chain.outputs.failed == 'true'
+        env:
+          MAIL_SMTP_SERVER: ${{ secrets.MAIL_SMTP_SERVER }}
+          MAIL_SMTP_PORT: ${{ secrets.MAIL_SMTP_PORT }}
+          MAIL_SENDER: ${{ secrets.MAIL_SENDER }}
+          MAIL_RECEIVER: ${{ secrets.MAIL_RECEIVER }}
+          MAIL_AUTH_CODE: ${{ secrets.MAIL_AUTH_CODE }}
+        run: |
+          body=$(printf '%s\n' \
+            '本轮抢机已完成，但自动拉起下一轮连续 3 次失败。' \
+            '' \
+            "运行页面：${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}" \
+            '' \
+            '云端看门狗 watchdog.yml 会在约 15 分钟内检测到断链并尝试恢复。' \
+            '若你长时间没收到新的抢机记录，请到 GitHub Actions 页面检查工作流是否被停用。' \
+            '' \
+            '本邮件由 GitHub Actions 自动发出。')
+          python notify_failure.py --subject "【告警】抢机链路自动续接失败（已重试3次）" --body "$body"
