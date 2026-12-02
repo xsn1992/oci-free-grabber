@@ -489,6 +489,8 @@ def main():
     ap.add_argument("--image-id", default=None)
     ap.add_argument("--interval", type=int, default=60, help="重试间隔秒数")
     ap.add_argument("--attempts", type=int, default=0, help="本次运行最多尝试次数，0=不限")
+    ap.add_argument("--max-runtime", type=int, default=0,
+                    help="本次运行最长秒数，0=不限；到点以退出码 4 干净退出")
     ap.add_argument("--max-attempts", type=int, default=None, help="同 --attempts（旧参数）")
     ap.add_argument("--scheduled", action="store_true", help="定时任务预设：30 次 x 60 秒")
     ap.add_argument("--dry-run", action="store_true", help="只解析参数，不创建")
@@ -548,8 +550,13 @@ def main():
     try:
         attempt = 0
         started = time.time()
-        throttled = 0  # 连续被限流（429）的次数，用来逐步退避
+        deadline = started + args.max_runtime if args.max_runtime else None
+        throttled = 0  # 连续被限流（429）的次数，用来温和退避
         while True:
+            # 到点就干净退出，保证后续清理步骤（删密钥/发通知）还能执行
+            if deadline and time.time() >= deadline:
+                log("已达本轮时间上限 {} 秒，本轮结束，等下一轮定时任务".format(args.max_runtime))
+                return EXIT_CAPACITY
             attempt += 1
             try:
                 resp = compute.launch_instance(build_details(args, info, ssh_pub))
@@ -559,15 +566,17 @@ def main():
             except ServiceError as err:
                 status = getattr(err, "status", 0) or 0
                 if status == 429:
-                    # 触到 OCI 限流：指数退避，绝不对着接口硬刷
+                    # 触到 OCI 限流：温和退避（30/45/60 秒封顶），不硬刷也不空耗窗口
                     throttled += 1
-                    wait = min(300, 60 * (2 ** (throttled - 1)))
+                    wait = min(60, 30 + 15 * (throttled - 1))
+                    if deadline:
+                        wait = min(wait, max(5, int(deadline - time.time())))
                     log("第 {} 次：被限流 429（连续第 {} 次），退避 {} 秒后再试".format(
                         attempt, throttled, wait))
                     if args.attempts and attempt >= args.attempts:
                         log("本次已尝试 {} 次未抢到，等下一轮定时任务".format(attempt))
                         return EXIT_CAPACITY
-                    time.sleep(wait + random.randint(0, 15))
+                    time.sleep(wait + random.randint(0, 5))
                     continue
                 throttled = 0
                 if is_capacity_error(err):
