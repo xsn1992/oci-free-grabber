@@ -1,14 +1,23 @@
 name: Oracle Free ARM Grabber
 
 # ─────────────────────────────────────────────────────────────
-# 私人仓库的 Actions 免费额度是 2000 分钟/月，因此这里按额度设计：
-#   每 2 小时一轮 × 12 轮/天 × 每轮约 4 分钟 ≈ 1440 分钟/月
-#   留出约 560 分钟余量给手动调试，不会月中被额度掐断
-# cron 刻意偏移到 :17，避开整点高负载（GitHub 官方建议），减少启动延迟
+# 仓库设为 public 后，标准 GitHub-hosted runner 的用量不计入每月额度
+# （官方原文：Standard GitHub-hosted runners in public repositories 属于
+#  独立免费项，不消耗 included compute usage），所以这里可以高频轮询。
+#
+# 轮询节奏：每 10 分钟启动一轮，每轮连续抢 8 分钟
+#   → 每天 144 轮，覆盖率约 80%，一天约 1150 次 LaunchInstance 尝试
+#   → cron 刻意偏移到 :04/:14/:24…，避开整点调度高峰，减少启动延迟
+#
+# 敏感信息全部放在 GitHub Secrets（公开仓库下 Secrets 依然不可见、日志自动打码）：
+#   OCI_BUNDLE_B64     甲骨文 API 配置包（base64）
+#   SSH_PUBKEY_EXTRA   备用固定公钥（兜底登录通道，私钥只在你本地）
+#   MAIL_*             成功通知 + 私钥投递
+# 私钥绝不进 Artifact：公开仓库的 Artifact 任何登录用户都能下载。
 # ─────────────────────────────────────────────────────────────
 on:
   schedule:
-    - cron: '17 */2 * * *'
+    - cron: '4-54/10 * * * *'
   workflow_dispatch:
 
 concurrency:
@@ -23,7 +32,7 @@ permissions:
 jobs:
   grab:
     runs-on: ubuntu-latest
-    timeout-minutes: 8
+    timeout-minutes: 12
 
     steps:
       - name: Checkout
@@ -56,15 +65,18 @@ jobs:
           fi
           echo "subnet_id=$subnet" >> "$GITHUB_OUTPUT"
 
-      # 不传 --ssh-key，脚本会为这一轮现场生成一对全新密钥
+      # 不传 --ssh-key，脚本为这一轮现场生成一对全新密钥；
+      # SSH_PUBKEY_EXTRA 会作为第二把公钥一起注入，邮件失败也能登录。
       - name: Grab free ARM instance
         id: grab
+        env:
+          SSH_PUBKEY_EXTRA: ${{ secrets.SSH_PUBKEY_EXTRA }}
         run: |
           set +e
           python oci_launch_retry.py \
-            --interval 38 \
-            --attempts 6 \
-            --max-runtime 140 \
+            --interval 30 \
+            --attempts 16 \
+            --max-runtime 480 \
             --shape VM.Standard.A1.Flex \
             --ocpus 2 \
             --memory 12 \
@@ -82,7 +94,7 @@ jobs:
           fi
           exit "$code"
 
-      # 没抢到就把本轮生成的密钥删掉，下一轮重新生成，避免留一堆无用密钥
+      # 没抢到就把本轮生成的密钥删掉，下一轮重新生成
       - name: Discard SSH key when nothing was created
         if: steps.grab.outputs.exit_code != '0'
         run: |
@@ -95,18 +107,18 @@ jobs:
             echo "本轮没有生成密钥文件"
           fi
 
-      # 只有抢到才保留并上传，私人仓库下只有你能下载
-      - name: Keep SSH key as artifact
+      # 私钥只走邮件这一条带外通道（公开仓库不能放 Artifact）
+      - name: Email SSH key and instance info
+        id: mail
         if: steps.grab.outputs.exit_code == '0'
-        uses: actions/upload-artifact@v4
-        with:
-          name: free-arm-ssh-key
-          path: |
-            ssh-key-*.key
-            ssh-key-*.key.pub
-            launch_result.json
-          retention-days: 90
-          if-no-files-found: warn
+        continue-on-error: true
+        env:
+          MAIL_SMTP_SERVER: ${{ secrets.MAIL_SMTP_SERVER }}
+          MAIL_SMTP_PORT: ${{ secrets.MAIL_SMTP_PORT }}
+          MAIL_SENDER: ${{ secrets.MAIL_SENDER }}
+          MAIL_RECEIVER: ${{ secrets.MAIL_RECEIVER }}
+          MAIL_AUTH_CODE: ${{ secrets.MAIL_AUTH_CODE }}
+        run: python notify_mail.py
 
       - name: Publish result summary
         if: always()
@@ -119,20 +131,20 @@ jobs:
           print("| 项目 | 值 |")
           print("| --- | --- |")
           rows = [
-              ("display_name", "实例名称"), ("id", "OCID"), ("public_ip", "公网 IP"),
-              ("region", "区域"), ("availability_domain", "可用性域"),
-              ("shape", "规格"), ("ocpus", "OCPU"), ("memory_gb", "内存 GB"),
-              ("boot_volume_gb", "引导卷 GB"), ("boot_volume_vpus_per_gb", "引导卷 VPU"),
-              ("image_name", "镜像"), ("subnet_id", "子网"),
+              ("display_name", "实例名称"), ("region", "区域"),
+              ("availability_domain", "可用性域"), ("shape", "规格"),
+              ("ocpus", "OCPU"), ("memory_gb", "内存 GB"),
+              ("boot_volume_gb", "引导卷 GB"),
+              ("boot_volume_vpus_per_gb", "引导卷 VPU"),
+              ("image_name", "镜像"),
               ("recorded_at", "记录时间"),
           ]
           for k, label in rows:
               v = d.get(k)
               if v not in (None, ""):
                   print("| {} | `{}` |".format(label, v))
-          print("\n登录（私钥见本次运行的 Artifact `free-arm-ssh-key`）：")
-          print("\n```bash\nchmod 600 ssh-key-*.key\nssh -i ssh-key-*.key ubuntu@{}\n```".format(
-              d.get("public_ip") or "<公网IP>"))
+          print("\n公网 IP 与 SSH 私钥已发送到通知邮箱，")
+          print("也可在甲骨文控制台实例详情页查看公网 IP。")
           PY
           else
             echo "本轮未抢到，实例尚未创建。" >> "$GITHUB_STEP_SUMMARY"
@@ -143,30 +155,35 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          ip=$(python -c "import json;print(json.load(open('launch_result.json'))['public_ip'] or '')" 2>/dev/null || echo '')
-          oid=$(python -c "import json;print(json.load(open('launch_result.json'))['id'])" 2>/dev/null || echo '')
           body=$(printf '%s\n' \
-            "实例 OCID: ${oid}" \
-            "公网 IP: ${ip}" \
+            "实例已创建成功，记录时间 $(date -u +'%F %T UTC')。" \
             "" \
-            "登录: 从本次运行的 Artifacts 下载 free-arm-ssh-key，然后 ssh -i ssh-key-*.key ubuntu@${ip}" \
+            "公网 IP 与 SSH 私钥（含私钥附件）已发送到通知邮箱，请查收。" \
             "" \
-            "私钥只存在于 Artifact 与成功邮件中，仓库里没有任何私钥。")
+            "本仓库为公开仓库，出于安全考虑，公网 IP / OCID / 私钥均不在此处展示。" \
+            "如未收到邮件，请到甲骨文控制台查看实例公网 IP，并使用你本地保存的固定私钥登录。")
           gh issue create \
             --title "免费实例已就绪 $(date -u +%F)" \
             --body "$body" || echo "创建 issue 失败（不影响实例）"
 
-      # 抢到就自动停用，避免继续消耗私人仓库额度
+      # 抢到就自动停用，避免继续无意义地跑
       - name: Disable schedule after success
-        if: steps.grab.outputs.exit_code == '0'
+        if: always() && steps.grab.outputs.exit_code == '0'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           if gh workflow disable grab.yml; then
-            echo "已自动停用定时任务（实例已创建，不再消耗额度）"
+            echo "已自动停用定时任务（实例已创建，不再重复创建）"
           else
             echo "::warning::自动停用失败，请手动到 Actions 页面点 Disable workflow"
           fi
+
+      # 邮件是私钥的唯一通道，发不出去必须让人看见
+      - name: Fail loudly when mail delivery failed
+        if: steps.mail.outcome == 'failure'
+        run: |
+          echo "::error::实例已创建，但邮件投递失败。请立即到甲骨文控制台查看公网 IP，并用本地固定私钥登录。"
+          exit 1
 
       - name: Keep scheduled workflow alive
         if: github.event_name == 'schedule' && steps.grab.outputs.exit_code != '0'
