@@ -1,0 +1,141 @@
+name: Chain Watchdog
+
+# ─────────────────────────────────────────────────────────────
+# 纯 GitHub 云端的链路看门狗：不读本机文件、不依赖任何外部调度器。
+#
+# 它自己也是自链式运行（每轮结束前 dispatch 下一轮），与主抢机工作流
+# 完全独立。主链若整条断掉或被误停用，由它负责重新启用并拉起。
+#
+# 检查周期约 15 分钟；主链超过 25 分钟没有新运行就判定为断链。
+# 检测到「免费实例已就绪」issue 后自我停用，不再空转。
+# ─────────────────────────────────────────────────────────────
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: oci-watchdog
+  cancel-in-progress: false
+
+permissions:
+  actions: write
+  issues: read
+  contents: read
+
+jobs:
+  watch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Check main chain and revive if needed
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -e
+          api="https://api.github.com/repos/$GITHUB_REPOSITORY"
+          auth="Authorization: Bearer $GH_TOKEN"
+
+          # 1) 先找到主工作流 id（不能用 /actions/runs，那会把本看门狗自己的运行也算进去）
+          curl -s -H "$auth" -H "Accept: application/vnd.github+json" \
+            "$api/actions/workflows" -o /tmp/wfs.json
+          wid=$(python - <<'PY'
+          import json
+          d = json.load(open('/tmp/wfs.json', encoding='utf-8'))
+          for w in d.get('workflows', []):
+              if w['path'].endswith('grab.yml'):
+                  print(w['id'])
+                  break
+          PY
+          )
+          if [ -z "$wid" ]; then
+            echo "::error::找不到 grab.yml 工作流"
+            exit 1
+          fi
+
+          # 2) 只查主工作流自己的最近一次运行
+          curl -s -H "$auth" -H "Accept: application/vnd.github+json" \
+            "$api/actions/workflows/$wid/runs?per_page=1" -o /tmp/last.json
+          age=$(python - <<'PY'
+          import json, datetime
+          try:
+              d = json.load(open('/tmp/last.json', encoding='utf-8'))
+              r = d['workflow_runs'][0]
+              t = datetime.datetime.fromisoformat(r['created_at'].replace('Z', '+00:00'))
+              print(int((datetime.datetime.now(datetime.timezone.utc) - t).total_seconds() // 60))
+          except Exception:
+              print(9999)
+          PY
+          )
+          echo "主链最近一次运行距今 ${age} 分钟"
+
+          # 3) 是否已经抢到机器：有成功 issue 就自我停用
+          got=$(curl -s -H "$auth" -H "Accept: application/vnd.github+json" \
+            "$api/issues?state=all&per_page=30" | python -c "
+          import sys, json
+          try:
+              d = json.load(sys.stdin)
+              print('yes' if any('免费实例已就绪' in (i.get('title') or '') and 'pull_request' not in i for i in d) else 'no')
+          except Exception:
+              print('no')
+          ")
+          if [ "$got" = "yes" ]; then
+            echo "检测到成功 issue，实例已抢到，看门狗自我停用"
+            echo "stop=true" >> "$GITHUB_OUTPUT"
+            gh workflow disable watchdog.yml || true
+            exit 0
+          fi
+
+          # 4) 链路正常就不动
+          if [ "$age" -le 25 ]; then
+            echo "链路正常，不做任何改动"
+            exit 0
+          fi
+
+          # 5) 断链：若工作流被停用，先重新启用
+          curl -s -H "$auth" -H "Accept: application/vnd.github+json" \
+            "$api/actions/workflows/$wid" -o /tmp/w.json
+          state=$(python -c "import json;print(json.load(open('/tmp/w.json',encoding='utf-8')).get('state',''))")
+          if [ "$state" != "active" ]; then
+            echo "主工作流状态=$state，重新启用"
+            curl -s -X PUT -H "$auth" -H "Accept: application/vnd.github+json" \
+              "$api/actions/workflows/$wid/enable" -w "enable HTTP=%{http_code}\n" -o /dev/null
+          fi
+
+          # 6) 手动拉起一轮，并重试 3 次
+          http=""
+          for n in 1 2 3; do
+            http=$(curl -sL -o /tmp/disp.json -w '%{http_code}' -X POST \
+              -H "$auth" -H "Accept: application/vnd.github+json" \
+              -d '{"ref":"main"}' \
+              "$api/actions/workflows/grab.yml/dispatches")
+            echo "看门狗拉起主链第 $n 次：HTTP $http"
+            [ "$http" = "204" ] && break
+            sleep $((n * 15))
+          done
+          if [ "$http" != "204" ]; then
+            echo "::warning::看门狗拉起失败，下一轮检查会再试"
+          fi
+
+      - name: Chain next watchdog round
+        if: steps.check.outputs.stop != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # 纯云端自持：等约 14 分钟后派发下一次看门狗检查
+          sleep 840
+          api="https://api.github.com/repos/$GITHUB_REPOSITORY"
+          http=""
+          for n in 1 2 3; do
+            http=$(curl -sL -o /dev/null -w '%{http_code}' -X POST \
+              -H "Authorization: Bearer $GH_TOKEN" \
+              -H "Accept: application/vnd.github+json" \
+              -d '{"ref":"main"}' \
+              "$api/actions/workflows/watchdog.yml/dispatches")
+            echo "看门狗续链第 $n 次：HTTP $http"
+            [ "$http" = "204" ] && break
+            sleep $((n * 15))
+          done
+          if [ "$http" != "204" ]; then
+            echo "::warning::看门狗续链失败"
+          fi
