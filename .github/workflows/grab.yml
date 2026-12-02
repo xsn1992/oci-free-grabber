@@ -19,7 +19,7 @@ permissions:
 jobs:
   grab:
     runs-on: ubuntu-latest
-    timeout-minutes: 12
+    timeout-minutes: 15
 
     steps:
       - name: Checkout
@@ -47,8 +47,8 @@ jobs:
         run: |
           set +e
           python oci_launch_retry.py \
-            --interval 40 \
-            --attempts 4 \
+            --interval 38 \
+            --attempts 7 \
             --shape VM.Standard.A1.Flex \
             --ocpus 2 \
             --memory 12 \
