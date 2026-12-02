@@ -48,7 +48,7 @@ jobs:
           set +e
           python oci_launch_retry.py \
             --interval 38 \
-            --attempts 7 \
+            --attempts 6 \
             --shape VM.Standard.A1.Flex \
             --ocpus 2 \
             --memory 12 \
