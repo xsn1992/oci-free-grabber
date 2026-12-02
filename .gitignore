@@ -13,6 +13,7 @@ ssh-key-*
 bundle.json
 email_config.json
 launch_result.json
+.subnet_id
 lock.txt
 logs/
 __pycache__/
