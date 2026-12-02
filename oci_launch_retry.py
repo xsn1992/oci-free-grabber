@@ -327,10 +327,12 @@ def report(compute, vnet, cfg, instance, args, ssh_priv_path=None, ssh_pub_path=
 
     log("=" * 62)
     log("{}：{}".format("实例已存在（跳过创建）" if reused else "创建成功", instance.display_name))
-    log("OCID：{}".format(instance.id))
+    # 公开仓库日志所有人可见：OCID / 公网 IP 只写进结果文件与邮件，不在日志展示
+    oid = instance.id or ""
+    log("OCID：{}".format("{}…{}".format(oid[:18], oid[-6:]) if len(oid) > 26 else oid))
     log("状态：{}".format(instance.lifecycle_state))
     if public_ip:
-        log("公网 IP：{}".format(public_ip))
+        log("公网 IP：已写入结果文件并通过邮件发送（公开日志不展示）")
     if ssh_priv_path:
         log("SSH 私钥：{}".format(ssh_priv_path))
         log("SSH 公钥：{}".format(ssh_pub_path))
