@@ -256,12 +256,20 @@ jobs:
           fi
 
           # 仓库改名后旧地址会返回 307，必须 -L 跟随跳转，否则链条断掉
-          http=$(curl -sL -o /tmp/chain.json -w '%{http_code}' -X POST \
-            -H "$auth" -H "Accept: application/vnd.github+json" \
-            -d '{"ref":"main","inputs":{"chain":"true"}}' \
-            "${api}/actions/workflows/grab.yml/dispatches")
-          echo "链式触发下一轮：HTTP ${http}"
+          # 网络抖动/临时 5xx 时重试 3 次，避免一次失败就断链
+          http=""
+          for attempt in 1 2 3; do
+            http=$(curl -sL -o /tmp/chain.json -w '%{http_code}' -X POST \
+              -H "$auth" -H "Accept: application/vnd.github+json" \
+              -d '{"ref":"main","inputs":{"chain":"true"}}' \
+              "${api}/actions/workflows/grab.yml/dispatches")
+            echo "链式触发第 ${attempt} 次：HTTP ${http}"
+            if [ "$http" = "204" ]; then
+              break
+            fi
+            sleep $((attempt * 15))
+          done
           if [ "$http" != "204" ]; then
-            echo "::warning::链式触发失败（HTTP ${http}），将依赖 cron 兜底"
+            echo "::warning::链式触发连续 3 次失败，等待外部看门狗重新拉起"
             cat /tmp/chain.json || true
           fi
