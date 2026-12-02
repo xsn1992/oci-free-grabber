@@ -253,7 +253,8 @@ jobs:
             exit 0
           fi
 
-          http=$(curl -s -o /tmp/chain.json -w '%{http_code}' -X POST \
+          # 仓库改名后旧地址会返回 307，必须 -L 跟随跳转，否则链条断掉
+          http=$(curl -sL -o /tmp/chain.json -w '%{http_code}' -X POST \
             -H "$auth" -H "Accept: application/vnd.github+json" \
             -d '{"ref":"main","inputs":{"chain":"true"}}' \
             "${api}/actions/workflows/grab.yml/dispatches")
