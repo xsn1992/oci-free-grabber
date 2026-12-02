@@ -7,7 +7,8 @@
   2. 没有 → 新建 VCN + Internet 网关 + 默认路由 + 公网子网（含 SSH 放行）
   3. 建网失败 → 兜底复用账号里任意已有的公网子网，保证抢机不中断
 
-最后一行固定输出 SUBNET_ID=<ocid>，供工作流用 --subnet-id 传给抢机脚本。
+最后一行固定输出 SUBNET_ID=<打码后的 ocid>，完整值写入 .subnet_id 文件供工作流读取。
+（仓库是公开的，Actions 日志任何人都能看，因此 OCID 不明文出现在日志里。）
 """
 import os
 import sys
@@ -24,6 +25,26 @@ from oci.core.models import (
     TcpOptions,
     UpdateRouteTableDetails,
 )
+
+SUBNET_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".subnet_id")
+
+
+def mask_id(ocid):
+    """OCID 打码：只留前缀和后 6 位，避免公开日志暴露租户资源标识。"""
+    if not ocid:
+        return ""
+    if len(ocid) <= 26:
+        return ocid
+    return "{}…{}".format(ocid[:18], ocid[-6:])
+
+
+def emit_subnet(subnet):
+    """完整子网 OCID 落盘给工作流，日志只打印打码形式。"""
+    with open(SUBNET_FILE, "w", encoding="utf-8") as fh:
+        fh.write(subnet.id)
+    print("SUBNET_ID={}".format(mask_id(subnet.id)))
+    print("（完整子网 OCID 已写入 .subnet_id，不在日志展示）")
+
 
 MANAGED_VCN_NAME = "oci-free-vcn"
 VCN_CIDR = "10.88.0.0/16"
@@ -151,13 +172,13 @@ def main():
         if subs:
             print("复用专用 VCN 的公网子网：{}（{}）".format(
                 subs[0].display_name, subs[0].cidr_block))
-            print("SUBNET_ID={}".format(subs[0].id))
+            emit_subnet(subs[0])
             return 0
 
     # 2) 新建专用网络；失败则兜底复用已有公网子网
     try:
         subnet = create_managed_network(vnet, compartment)
-        print("SUBNET_ID={}".format(subnet.id))
+        emit_subnet(subnet)
         return 0
     except Exception as exc:  # noqa: BLE001
         print("新建专用 VCN 失败：{}".format(exc))
@@ -169,7 +190,7 @@ def main():
         vcn, subnet = existing[0]
         print("兜底使用：{}/{}（{}）".format(
             vcn.display_name, subnet.display_name, subnet.cidr_block))
-        print("SUBNET_ID={}".format(subnet.id))
+        emit_subnet(subnet)
         return 0
 
 
