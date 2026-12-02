@@ -194,8 +194,10 @@ jobs:
           echo "::error::实例已创建，但邮件投递失败。请立即到甲骨文控制台查看公网 IP，并用本地固定私钥登录。"
           exit 1
 
+      # 心跳原本只在 schedule 触发时写，但本仓库 schedule 从不触发，等于永远不生效。
+      # 改成任何未成功的轮次都检查，30 天写一次提交，规避 60 天无活动被停用的风险。
       - name: Keep scheduled workflow alive
-        if: github.event_name == 'schedule' && steps.grab.outputs.exit_code != '0'
+        if: steps.grab.outputs.exit_code != '0'
         run: |
           set -e
           HB=.github/heartbeat.txt
