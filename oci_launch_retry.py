@@ -273,7 +273,8 @@ def resolve_extra_key(args):
 
 def build_details(args, info, ssh_pub):
     # 甲骨文 ssh_authorized_keys 支持多行多把公钥，用换行分隔
-    keys = [k for k in (ssh_pub, resolve_extra_key(args)) if k]
+    # 备用公钥在 main() 里只解析一次，挂在 args 上，避免每次尝试重复打印日志
+    keys = [k for k in (ssh_pub, getattr(args, "_extra_key", "")) if k]
     details = dict(
         compartment_id=info["compartment_id"],
         availability_domain=info["availability_domain"],
@@ -568,6 +569,9 @@ def main():
     ssh_pub, ssh_priv_path, ssh_pub_path = prepare_ssh_key(args)
     if not ssh_pub:
         return EXIT_CONFIG
+
+    # 备用固定公钥只解析一次，供后续每次尝试复用
+    args._extra_key = resolve_extra_key(args)
 
     if not acquire_lock():
         return EXIT_OK
