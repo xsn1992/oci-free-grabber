@@ -1,0 +1,125 @@
+name: Oracle Free ARM Grabber
+
+# 每 5 分钟一轮（GitHub 定时任务的最小粒度）。
+# 每轮内部再连续尝试 4 次、每次间隔 40 秒，所以实际是「不停地敲」。
+on:
+  schedule:
+    - cron: '*/5 * * * *'
+  workflow_dispatch:
+
+# 同一时间只允许一个抢机任务，避免并发重复下单
+concurrency:
+  group: oci-free-grab
+  cancel-in-progress: false
+
+permissions:
+  contents: write   # 心跳提交，防止 60 天无活动被自动停用
+  issues: write     # 成功后开 issue 留档
+
+jobs:
+  grab:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+          cache: 'pip'
+
+      - name: Install dependencies
+        run: python -m pip install --upgrade --quiet oci cryptography
+
+      - name: Restore OCI credentials
+        env:
+          OCI_BUNDLE_B64: ${{ secrets.OCI_BUNDLE_B64 }}
+        run: python setup_creds.py
+
+      - name: Bootstrap VCN if missing
+        run: python bootstrap_vcn.py
+
+      - name: Grab free ARM instance
+        id: grab
+        run: |
+          set +e
+          python oci_launch_retry.py \
+            --interval 40 \
+            --attempts 4 \
+            --shape VM.Standard.A1.Flex \
+            --ocpus 2 \
+            --memory 12 \
+            --boot-volume-gb 50 \
+            --boot-vpu 120 \
+            --display-name free-arm-1 \
+            --ssh-key keys/free-arm.pub
+          code=$?
+          echo "exit_code=$code" >> "$GITHUB_OUTPUT"
+          echo "脚本退出码：$code（0=成功/已存在，4=本轮没抢到，2=配置错误，3=配额不足）"
+          # 4 = 本轮容量不足，属于正常结果，不让工作流标红
+          if [ "$code" -eq 0 ] || [ "$code" -eq 4 ]; then
+            exit 0
+          fi
+          exit "$code"
+
+      - name: Publish result summary
+        if: always()
+        run: |
+          if [ -f launch_result.json ]; then
+            python - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import json
+          d = json.load(open("launch_result.json", encoding="utf-8"))
+          print("## 甲骨文免费实例已创建\n")
+          print("| 项目 | 值 |")
+          print("| --- | --- |")
+          for k, label in [
+              ("display_name", "实例名称"), ("id", "OCID"), ("public_ip", "公网 IP"),
+              ("shape", "规格"), ("ocpus", "OCPU"), ("memory_gb", "内存 GB"),
+              ("boot_volume_gb", "引导卷 GB"), ("boot_volume_vpus_per_gb", "引导卷 VPU"),
+              ("recorded_at", "记录时间"),
+          ]:
+              v = d.get(k)
+              if v not in (None, ""):
+                  print("| {} | `{}` |".format(label, v))
+          print("\n登录命令（私钥在本机 `keys/free-arm.key`）：")
+          print("\n```bash\nssh -i keys/free-arm.key ubuntu@{}\n```".format(d.get("public_ip") or "<公网IP>"))
+          PY
+          else
+            echo "本轮未抢到，实例尚未创建。" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Open issue on success
+        if: steps.grab.outputs.exit_code == '0'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ip=$(python -c "import json;print(json.load(open('launch_result.json'))['public_ip'] or '')" 2>/dev/null || echo '')
+          oid=$(python -c "import json;print(json.load(open('launch_result.json'))['id'])" 2>/dev/null || echo '')
+          gh issue create \
+            --title "✅ 免费实例已就绪 $(date -u +%F)" \
+            --body "实例 OCID：\`${oid}\`
+公网 IP：\`${ip}\`
+
+登录：\`ssh -i keys/free-arm.key ubuntu@${ip}\`
+
+> 私钥不在仓库里（仓库是公开的），请使用你本地保存的 \`keys/free-arm.key\`。" \
+            || echo "创建 issue 失败（不影响实例）"
+
+      - name: Keep scheduled workflow alive
+        if: github.event_name == 'schedule'
+        run: |
+          set -e
+          HB=.github/heartbeat.txt
+          last=$(cat "$HB" 2>/dev/null || echo "1970-01-01")
+          now=$(date -u +%Y-%m-%d)
+          if [ "$(date -u -d "$last +30 days" +%Y-%m-%d)" \< "$now" ]; then
+            date -u +%Y-%m-%d > "$HB"
+            git config user.name "oci-grabber-bot"
+            git config user.email "actions@users.noreply.github.com"
+            git add "$HB"
+            git commit -m "chore: heartbeat $now" || true
+            git push || true
+          fi
