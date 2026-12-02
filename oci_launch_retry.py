@@ -251,7 +251,29 @@ def find_existing(compute, compartment, display_name):
     return None
 
 
+def resolve_extra_key(args):
+    """备用固定公钥：邮件投递失败时的兜底登录通道。
+
+    来源优先级：--ssh-key-extra 参数 > 环境变量 SSH_PUBKEY_EXTRA。
+    参数值既可以是公钥文本本身，也可以是公钥文件路径。
+    """
+    raw = (getattr(args, "ssh_key_extra", None) or os.environ.get("SSH_PUBKEY_EXTRA") or "").strip()
+    if not raw:
+        return ""
+    if "\n" not in raw and os.path.exists(os.path.expanduser(raw)):
+        raw = open(os.path.expanduser(raw), "r", encoding="utf-8").read().strip()
+    lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
+    valid = [ln for ln in lines if ln.startswith(("ssh-", "ecdsa-", "sk-"))]
+    if not valid:
+        log("[!] 备用公钥格式无法识别，已忽略")
+        return ""
+    log("[OK] 已附加备用固定公钥（{} 个），即使邮件失败也能用本地私钥登录".format(len(valid)))
+    return "\n".join(valid)
+
+
 def build_details(args, info, ssh_pub):
+    # 甲骨文 ssh_authorized_keys 支持多行多把公钥，用换行分隔
+    keys = [k for k in (ssh_pub, resolve_extra_key(args)) if k]
     details = dict(
         compartment_id=info["compartment_id"],
         availability_domain=info["availability_domain"],
@@ -266,7 +288,7 @@ def build_details(args, info, ssh_pub):
             subnet_id=info["subnet_id"],
             assign_public_ip=True,
         ),
-        metadata={"ssh_authorized_keys": ssh_pub},
+        metadata={"ssh_authorized_keys": "\n".join(keys)},
     )
     if not args.no_shape_config:
         details["shape_config"] = LaunchInstanceShapeConfigDetails(
@@ -483,6 +505,8 @@ def main():
     ap.add_argument("--os", default="Canonical Ubuntu")
     ap.add_argument("--os-version", default="24.04")
     ap.add_argument("--ssh-key", default=None, help="指定公钥；不传则每轮自动生成一把新密钥")
+    ap.add_argument("--ssh-key-extra", default=None,
+                    help="额外注入的固定公钥（文本或文件路径），作为邮件投递失败时的兜底登录通道")
     ap.add_argument("--compartment-id", default=None)
     ap.add_argument("--availability-domain", default=None)
     ap.add_argument("--subnet-id", default=None)
