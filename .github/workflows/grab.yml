@@ -5,11 +5,12 @@ name: Oracle Free ARM Grabber
 # （官方原文：Standard GitHub-hosted runners in public repositories 属于
 #  独立免费项，不消耗 included compute usage），所以这里可以高频轮询。
 #
-# 轮询节奏：每 10 分钟启动一轮，每轮连续抢 9 分钟
-#   → 每天 144 轮，覆盖率约 96%，约 1150 次有效 LaunchInstance/天
+# 轮询节奏：每轮连续抢 9 分钟，轮与轮之间由"自链式触发"首尾相接
+#   → 实测本仓库的 GitHub cron 调度器迟迟不排期（2 小时内 schedule 运行数为 0），
+#     所以主驱动改成链式派发：本轮结束前主动 dispatch 下一轮，不依赖 schedule。
+#   → cron 仅作为兜底（万一链断了，schedule 若能恢复仍会拉起一轮）。
 #   → 实测甲骨文对 LaunchInstance 的限流约 1 次/分钟：
-#     间隔 30 秒时有约一半请求被 429 挡掉，间隔 65 秒则基本每次都是有效请求
-#   → cron 刻意偏移到 :04/:14/:24…，避开整点调度高峰，减少启动延迟
+#     间隔 30 秒时有约一半请求被 429 挡掉，间隔 65 秒则基本每次都是有效请求。
 #
 # 敏感信息全部放在 GitHub Secrets（公开仓库下 Secrets 依然不可见、日志自动打码）：
 #   OCI_BUNDLE_B64     甲骨文 API 配置包（base64）
@@ -21,6 +22,11 @@ on:
   schedule:
     - cron: '4-54/10 * * * *'
   workflow_dispatch:
+    inputs:
+      chain:
+        description: '内部标记：由上一轮自动链式触发'
+        required: false
+        default: 'false'
 
 concurrency:
   group: oci-free-grab
@@ -207,4 +213,51 @@ jobs:
             git push || true
           else
             echo "心跳文件已是最新（$last），本轮跳过"
+          fi
+
+      # ───────────────────────────────────────────────────────────
+      # 自链式触发：本仓库的 GitHub cron 调度器迟迟不排期
+      # （实测 2 小时内 event=schedule 运行数为 0），因此不依赖 schedule，
+      # 由本轮结束时主动拉起下一轮，形成自持循环。
+      #
+      # 依据：GitHub 文档明确 workflow_dispatch 是 GITHUB_TOKEN 触发事件的例外，
+      # 用仓库自带的 GITHUB_TOKEN + actions:write 即可派发新的运行。
+      #
+      # 三个保护：
+      #   1. 退出码 2/3（配置错误、配额不足）不链式触发，避免死循环刷错误
+      #   2. 队列里已有排队运行时不再派发，避免堆积
+      #   3. 抢到（退出码 0）不链式触发，循环自然停止
+      # ───────────────────────────────────────────────────────────
+      - name: Chain next round
+        if: always() && steps.grab.outputs.exit_code != '0'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          code="${{ steps.grab.outputs.exit_code }}"
+          case "$code" in
+            2|3)
+              echo "退出码 $code（配置错误/配额不足），不链式触发，请人工排查"
+              exit 0
+              ;;
+          esac
+
+          api="https://api.github.com/repos/${GITHUB_REPOSITORY}"
+          auth="Authorization: Bearer ${GH_TOKEN}"
+
+          queued=$(curl -s -H "$auth" -H "Accept: application/vnd.github+json" \
+            "${api}/actions/runs?status=queued&per_page=100" \
+            | python -c "import sys,json;print(json.load(sys.stdin).get('total_count',0))" 2>/dev/null || echo 0)
+          if [ "${queued:-0}" -gt 1 ]; then
+            echo "队列中已有 ${queued} 个运行，本轮不再派发，避免堆积"
+            exit 0
+          fi
+
+          http=$(curl -s -o /tmp/chain.json -w '%{http_code}' -X POST \
+            -H "$auth" -H "Accept: application/vnd.github+json" \
+            -d '{"ref":"main","inputs":{"chain":"true"}}' \
+            "${api}/actions/workflows/grab.yml/dispatches")
+          echo "链式触发下一轮：HTTP ${http}"
+          if [ "$http" != "204" ]; then
+            echo "::warning::链式触发失败（HTTP ${http}），将依赖 cron 兜底"
+            cat /tmp/chain.json || true
           fi
