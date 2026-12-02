@@ -32,7 +32,7 @@ jobs:
           cache: 'pip'
 
       - name: Install dependencies
-        run: python -m pip install --upgrade --quiet oci cryptography
+        run: python -m pip install --upgrade --quiet -r requirements.txt
 
       - name: Restore OCI credentials
         env:
