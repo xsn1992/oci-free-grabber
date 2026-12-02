@@ -13,7 +13,7 @@ from oci.core.models import (
     CreateInternetGatewayDetails,
     CreateSubnetDetails,
     CreateVcnDetails,
-    RouteRuleDetails,
+    RouteRule,
     UpdateRouteTableDetails,
 )
 
@@ -77,7 +77,7 @@ def main():
     vnet.update_route_table(
         route_tables[0].id,
         UpdateRouteTableDetails(route_rules=[
-            RouteRuleDetails(
+            RouteRule(
                 destination="0.0.0.0/0",
                 network_entity_id=igw.id,
                 destination_type="CIDR_BLOCK",
