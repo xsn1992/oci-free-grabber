@@ -1,15 +1,16 @@
 name: Oracle Free ARM Grabber
 
-# 每 5 分钟一轮（GitHub 定时任务的最小粒度）。
-# 每轮内部再连续尝试 4 次、每次间隔 40 秒，所以实际是「不停地敲」。
+# ─────────────────────────────────────────────────────────────
+# 私人仓库的 Actions 免费额度是 2000 分钟/月，因此这里按额度设计：
+#   每 2 小时一轮 × 12 轮/天 × 每轮约 4 分钟 ≈ 1440 分钟/月
+#   留出约 560 分钟余量给手动调试，不会月中被额度掐断
+# cron 刻意偏移到 :17，避开整点高负载（GitHub 官方建议），减少启动延迟
+# ─────────────────────────────────────────────────────────────
 on:
   schedule:
-    # 每 5 分钟一轮，但刻意偏移到 :03 :08 :13 … 这些非整分，
-    # 避开整点/整五分的高负载时段（GitHub 官方建议，可显著减少延迟与丢队列）
-    - cron: '3,8,13,18,23,28,33,38,43,48,53,58 * * * *'
+    - cron: '17 */2 * * *'
   workflow_dispatch:
 
-# 同一时间只允许一个抢机任务，避免并发重复下单
 concurrency:
   group: oci-free-grab
   cancel-in-progress: false
@@ -17,11 +18,12 @@ concurrency:
 permissions:
   contents: write   # 心跳提交，防止 60 天无活动被自动停用
   issues: write     # 成功后开 issue 留档
+  actions: write    # 成功后自动停用本工作流
 
 jobs:
   grab:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 10
 
     steps:
       - name: Checkout
@@ -41,31 +43,69 @@ jobs:
           OCI_BUNDLE_B64: ${{ secrets.OCI_BUNDLE_B64 }}
         run: python setup_creds.py
 
-      - name: Bootstrap VCN if missing
-        run: python bootstrap_vcn.py
+      # 对应控制台「创建新虚拟云网络」：优先建/复用本任务专用 VCN，失败则兜底
+      - name: Prepare network
+        id: net
+        run: |
+          set -o pipefail
+          out=$(python bootstrap_vcn.py 2>&1 | tee /dev/stderr)
+          subnet=$(printf '%s\n' "$out" | sed -n 's/^SUBNET_ID=//p' | tail -n 1 | tr -d '\r')
+          if [ -z "$subnet" ]; then
+            echo "::error::没有拿到子网 OCID，无法创建实例"
+            exit 1
+          fi
+          echo "subnet_id=$subnet" >> "$GITHUB_OUTPUT"
 
+      # 不传 --ssh-key，脚本会为这一轮现场生成一对全新密钥
       - name: Grab free ARM instance
         id: grab
         run: |
           set +e
           python oci_launch_retry.py \
             --interval 38 \
-            --attempts 6 \
+            --attempts 5 \
             --shape VM.Standard.A1.Flex \
             --ocpus 2 \
             --memory 12 \
+            --os "Canonical Ubuntu" \
+            --os-version 24.04 \
             --boot-volume-gb 50 \
             --boot-vpu 120 \
             --display-name free-arm-1 \
-            --ssh-key keys/free-arm.pub
+            --subnet-id "${{ steps.net.outputs.subnet_id }}"
           code=$?
           echo "exit_code=$code" >> "$GITHUB_OUTPUT"
           echo "脚本退出码：$code（0=成功/已存在，4=本轮没抢到，2=配置错误，3=配额不足）"
-          # 4 = 本轮容量不足，属于正常结果，不让工作流标红
           if [ "$code" -eq 0 ] || [ "$code" -eq 4 ]; then
             exit 0
           fi
           exit "$code"
+
+      # 没抢到就把本轮生成的密钥删掉，下一轮重新生成，避免留一堆无用密钥
+      - name: Discard SSH key when nothing was created
+        if: steps.grab.outputs.exit_code != '0'
+        run: |
+          shopt -s nullglob
+          files=(ssh-key-*.key ssh-key-*.key.pub)
+          if [ ${#files[@]} -gt 0 ]; then
+            rm -f "${files[@]}"
+            echo "本轮未创建实例，已删除本次生成的密钥文件（${#files[@]} 个）"
+          else
+            echo "本轮没有生成密钥文件"
+          fi
+
+      # 只有抢到才保留并上传，私人仓库下只有你能下载
+      - name: Keep SSH key as artifact
+        if: steps.grab.outputs.exit_code == '0'
+        uses: actions/upload-artifact@v4
+        with:
+          name: free-arm-ssh-key
+          path: |
+            ssh-key-*.key
+            ssh-key-*.key.pub
+            launch_result.json
+          retention-days: 90
+          if-no-files-found: warn
 
       - name: Publish result summary
         if: always()
@@ -77,17 +117,21 @@ jobs:
           print("## 甲骨文免费实例已创建\n")
           print("| 项目 | 值 |")
           print("| --- | --- |")
-          for k, label in [
+          rows = [
               ("display_name", "实例名称"), ("id", "OCID"), ("public_ip", "公网 IP"),
+              ("region", "区域"), ("availability_domain", "可用性域"),
               ("shape", "规格"), ("ocpus", "OCPU"), ("memory_gb", "内存 GB"),
               ("boot_volume_gb", "引导卷 GB"), ("boot_volume_vpus_per_gb", "引导卷 VPU"),
+              ("image_name", "镜像"), ("subnet_id", "子网"),
               ("recorded_at", "记录时间"),
-          ]:
+          ]
+          for k, label in rows:
               v = d.get(k)
               if v not in (None, ""):
                   print("| {} | `{}` |".format(label, v))
-          print("\n登录命令（私钥在本机 `keys/free-arm.key`）：")
-          print("\n```bash\nssh -i keys/free-arm.key ubuntu@{}\n```".format(d.get("public_ip") or "<公网IP>"))
+          print("\n登录（私钥见本次运行的 Artifact `free-arm-ssh-key`）：")
+          print("\n```bash\nchmod 600 ssh-key-*.key\nssh -i ssh-key-*.key ubuntu@{}\n```".format(
+              d.get("public_ip") or "<公网IP>"))
           PY
           else
             echo "本轮未抢到，实例尚未创建。" >> "$GITHUB_STEP_SUMMARY"
@@ -104,19 +148,30 @@ jobs:
             "实例 OCID: ${oid}" \
             "公网 IP: ${ip}" \
             "" \
-            "登录命令: ssh -i keys/free-arm.key ubuntu@${ip}" \
+            "登录: 从本次运行的 Artifacts 下载 free-arm-ssh-key，然后 ssh -i ssh-key-*.key ubuntu@${ip}" \
             "" \
-            "私钥不在仓库里（仓库是公开的），请使用你本地保存的 keys/free-arm.key。")
+            "私钥只存在于 Artifact 与成功邮件中，仓库里没有任何私钥。")
           gh issue create \
             --title "免费实例已就绪 $(date -u +%F)" \
             --body "$body" || echo "创建 issue 失败（不影响实例）"
 
+      # 抢到就自动停用，避免继续消耗私人仓库额度
+      - name: Disable schedule after success
+        if: steps.grab.outputs.exit_code == '0'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh workflow disable grab.yml; then
+            echo "已自动停用定时任务（实例已创建，不再消耗额度）"
+          else
+            echo "::warning::自动停用失败，请手动到 Actions 页面点 Disable workflow"
+          fi
+
       - name: Keep scheduled workflow alive
-        if: github.event_name == 'schedule'
+        if: github.event_name == 'schedule' && steps.grab.outputs.exit_code != '0'
         run: |
           set -e
           HB=.github/heartbeat.txt
-          # 只取第一行，避免文件被写成多行时 date -d 报错
           last=$(head -n1 "$HB" 2>/dev/null | tr -d '[:space:]')
           case "$last" in
             [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]) ;;
