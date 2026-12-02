@@ -1,8 +1,13 @@
-# 私钥绝对不能进仓库（仓库是公开的，只提交 keys/free-arm.pub 公钥）
+# 本仓库是公开仓库（public）——任何私钥/凭据都绝对不能进版本库
 *.key
 *.pem
-*.key.pub
-!keys/free-arm.pub
+*.p12
+*.pfx
+*.ppk
+*.pub
+id_rsa*
+id_ed25519*
+ssh-key-*
 
 # 本地凭据与运行产物
 bundle.json
@@ -12,3 +17,6 @@ lock.txt
 logs/
 __pycache__/
 *.pyc
+
+# 例外：本文件自身与工作流
+!.gitignore
