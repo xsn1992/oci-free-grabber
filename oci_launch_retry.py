@@ -29,6 +29,7 @@ import argparse
 import json
 import os
 import random
+import re
 import smtplib
 import ssl
 import sys
@@ -41,6 +42,13 @@ LOG_DIR = os.path.join(HERE, "logs")
 RESULT_FILE = os.path.join(HERE, "launch_result.json")
 LOCK_FILE = os.path.join(HERE, ".launch.lock")
 EMAIL_CONFIG_FILE = os.path.join(HERE, "email_config.json")
+
+# 严格匹配「Canonical Ubuntu 24.04」标准镜像，形如：
+#   Canonical-Ubuntu-24.04-aarch64-2026.11.05-0
+# 刻意排除 -Minimal-、-GPU-、-aarch64-Minimal- 等带后缀的变体。
+IMAGE_NAME_RE = re.compile(
+    r"^Canonical-Ubuntu-24\.04-aarch64-\d{4}\.\d{2}\.\d{2}-\d+$", re.IGNORECASE
+)
 
 EXIT_OK = 0
 EXIT_CONFIG = 2
@@ -156,6 +164,7 @@ def discover(cfg, args):
     log("可用性域：{}（本区共 {} 个）".format(ad, len(ads)))
 
     image_id = args.image_id
+    image_name = ""
     if not image_id:
         kwargs = {
             "compartment_id": compartment,
@@ -166,17 +175,40 @@ def discover(cfg, args):
         if args.os:
             kwargs["operating_system"] = args.os
         images = compute.list_images(**kwargs).data
-        if args.os_version:
-            hit = [
-                i for i in images
-                if args.os_version in (i.operating_system_version or "")
-                or args.os_version in (i.display_name or "")
-            ]
-            images = hit or images
         if not images:
-            raise RuntimeError("找不到匹配镜像，请用 --os / --image-id 指定")
-        image_id = images[0].id
-        log("镜像：{}".format(images[0].display_name))
+            raise RuntimeError("找不到任何 {} 镜像".format(args.os or ""))
+
+        # 第一层：镜像名必须严格匹配 Canonical-Ubuntu-24.04-aarch64-YYYY.MM.DD-N
+        exact = [i for i in images if IMAGE_NAME_RE.match((i.display_name or "").strip())]
+        if not exact:
+            # 第二层兜底：版本号必须正好是 24.04，且名称不含 Minimal/GPU 等后缀
+            wanted = (args.os_version or "24.04").strip()
+            exact = [
+                i for i in images
+                if (i.operating_system_version or "").strip() == wanted
+                and not re.search(r"minimal|gpu|cloud-init", (i.display_name or ""), re.I)
+            ]
+        if not exact:
+            sample = ", ".join(i.display_name for i in images[:6])
+            raise RuntimeError(
+                "找不到标准的 Canonical Ubuntu 24.04 镜像（已排除 Minimal/GPU 等变体）。"
+                "候选示例：{}".format(sample)
+            )
+        chosen = exact[0]  # list_images 已按 TIMECREATED 倒序，取最新的标准镜像
+        image_id = chosen.id
+        image_name = chosen.display_name
+        log("镜像：{}（操作系统 {} / 版本 {}）".format(
+            chosen.display_name,
+            chosen.operating_system,
+            chosen.operating_system_version,
+        ))
+        # 再校验一次，宁可失败也不要用错镜像
+        if not IMAGE_NAME_RE.match((chosen.display_name or "").strip()):
+            raise RuntimeError(
+                "镜像名校验未通过：{}（要求形如 Canonical-Ubuntu-24.04-aarch64-2026.11.05-0）".format(
+                    chosen.display_name
+                )
+            )
 
     subnet_id = args.subnet_id
     if not subnet_id:
@@ -191,11 +223,18 @@ def discover(cfg, args):
         pool.sort(key=lambda s: (s.availability_domain not in (None, "", ad),))
         subnet_id = pool[0].id
         log("子网：{}（{}）".format(pool[0].display_name, "公网" if public else "私有，无公网 IP"))
+    else:
+        try:
+            sn = vnet.get_subnet(subnet_id).data
+            log("子网：{}（{}，由工作流指定）".format(sn.display_name, sn.cidr_block))
+        except Exception as exc:  # noqa: BLE001
+            log("[!] 查询指定子网信息失败（忽略）：{}".format(exc))
 
     return {
         "compartment_id": compartment,
         "availability_domain": ad,
         "image_id": image_id,
+        "image_name": image_name,
         "subnet_id": subnet_id,
     }
 
@@ -247,7 +286,8 @@ def load_previous_result():
         return {}
 
 
-def report(compute, vnet, cfg, instance, args, ssh_priv_path=None, ssh_pub_path=None, reused=False):
+def report(compute, vnet, cfg, instance, args, ssh_priv_path=None, ssh_pub_path=None,
+           reused=False, info=None):
     if reused and not ssh_priv_path:
         previous = load_previous_result()
         ssh_priv_path = previous.get("ssh_private_key")
@@ -287,6 +327,11 @@ def report(compute, vnet, cfg, instance, args, ssh_priv_path=None, ssh_pub_path=
                 "memory_gb": None if args.no_shape_config else args.memory,
                 "boot_volume_gb": args.boot_volume_gb,
                 "boot_volume_vpus_per_gb": args.boot_vpu,
+                "region": cfg.get("region"),
+                "availability_domain": (info or {}).get("availability_domain"),
+                "image_id": (info or {}).get("image_id"),
+                "image_name": (info or {}).get("image_name"),
+                "subnet_id": (info or {}).get("subnet_id"),
                 "ssh_private_key": ssh_priv_path,
                 "ssh_public_key": ssh_pub_path,
                 "recorded_at": datetime.now().isoformat(timespec="seconds"),
@@ -487,7 +532,7 @@ def main():
 
     existing = find_existing(compute, info["compartment_id"], args.display_name)
     if existing:
-        report(compute, vnet, cfg, existing, args, reused=True)
+        report(compute, vnet, cfg, existing, args, reused=True, info=info)
         return EXIT_OK
 
     if args.dry_run:
@@ -503,14 +548,28 @@ def main():
     try:
         attempt = 0
         started = time.time()
+        throttled = 0  # 连续被限流（429）的次数，用来逐步退避
         while True:
             attempt += 1
             try:
                 resp = compute.launch_instance(build_details(args, info, ssh_pub))
                 report(compute, vnet, cfg, resp.data, args,
-                       ssh_priv_path=ssh_priv_path, ssh_pub_path=ssh_pub_path)
+                       ssh_priv_path=ssh_priv_path, ssh_pub_path=ssh_pub_path, info=info)
                 return EXIT_OK
             except ServiceError as err:
+                status = getattr(err, "status", 0) or 0
+                if status == 429:
+                    # 触到 OCI 限流：指数退避，绝不对着接口硬刷
+                    throttled += 1
+                    wait = min(300, 60 * (2 ** (throttled - 1)))
+                    log("第 {} 次：被限流 429（连续第 {} 次），退避 {} 秒后再试".format(
+                        attempt, throttled, wait))
+                    if args.attempts and attempt >= args.attempts:
+                        log("本次已尝试 {} 次未抢到，等下一轮定时任务".format(attempt))
+                        return EXIT_CAPACITY
+                    time.sleep(wait + random.randint(0, 15))
+                    continue
+                throttled = 0
                 if is_capacity_error(err):
                     log("第 {} 次：容量不足，稍后重试（已等 {:.0f} 分钟）".format(
                         attempt, (time.time() - started) / 60))
