@@ -1,0 +1,14 @@
+# 私钥绝对不能进仓库（仓库是公开的，只提交 keys/free-arm.pub 公钥）
+*.key
+*.pem
+*.key.pub
+!keys/free-arm.pub
+
+# 本地凭据与运行产物
+bundle.json
+email_config.json
+launch_result.json
+lock.txt
+logs/
+__pycache__/
+*.pyc
