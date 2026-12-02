@@ -5,8 +5,10 @@ name: Oracle Free ARM Grabber
 # （官方原文：Standard GitHub-hosted runners in public repositories 属于
 #  独立免费项，不消耗 included compute usage），所以这里可以高频轮询。
 #
-# 轮询节奏：每 10 分钟启动一轮，每轮连续抢 8 分钟
-#   → 每天 144 轮，覆盖率约 80%，一天约 1150 次 LaunchInstance 尝试
+# 轮询节奏：每 10 分钟启动一轮，每轮连续抢 9 分钟
+#   → 每天 144 轮，覆盖率约 96%，约 1150 次有效 LaunchInstance/天
+#   → 实测甲骨文对 LaunchInstance 的限流约 1 次/分钟：
+#     间隔 30 秒时有约一半请求被 429 挡掉，间隔 65 秒则基本每次都是有效请求
 #   → cron 刻意偏移到 :04/:14/:24…，避开整点调度高峰，减少启动延迟
 #
 # 敏感信息全部放在 GitHub Secrets（公开仓库下 Secrets 依然不可见、日志自动打码）：
@@ -74,9 +76,9 @@ jobs:
         run: |
           set +e
           python oci_launch_retry.py \
-            --interval 30 \
-            --attempts 16 \
-            --max-runtime 480 \
+            --interval 65 \
+            --attempts 9 \
+            --max-runtime 540 \
             --shape VM.Standard.A1.Flex \
             --ocpus 2 \
             --memory 12 \
