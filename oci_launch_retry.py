@@ -178,37 +178,36 @@ def discover(cfg, args):
         if not images:
             raise RuntimeError("找不到任何 {} 镜像".format(args.os or ""))
 
-        # 第一层：镜像名必须严格匹配 Canonical-Ubuntu-24.04-aarch64-YYYY.MM.DD-N
-        exact = [i for i in images if IMAGE_NAME_RE.match((i.display_name or "").strip())]
-        if not exact:
-            # 第二层兜底：版本号必须正好是 24.04，且名称不含 Minimal/GPU 等后缀
-            wanted = (args.os_version or "24.04").strip()
-            exact = [
-                i for i in images
-                if (i.operating_system_version or "").strip() == wanted
-                and not re.search(r"minimal|gpu|cloud-init", (i.display_name or ""), re.I)
-            ]
+        # 与控制台一致：按「操作系统 + 版本」选镜像，不手敲带构建日期的镜像全名。
+        # list_images 已按 shape=VM.Standard.A1.Flex 过滤，返回的都是 ARM 可用镜像。
+        wanted = (args.os_version or "24.04").strip()
+        exact = [
+            i for i in images
+            if (i.operating_system_version or "").strip() == wanted
+            and not re.search(r"minimal|gpu|cloud-init", (i.display_name or ""), re.I)
+        ]
+        # aarch64 是 CPU 架构标识，不是系统变体。免费 ARM 机型只能用 aarch64 镜像；
+        # 不带 aarch64 的 x86 镜像根本不会出现在 A1.Flex 的 list_images 结果里。
+        if "A1.Flex" in (args.shape or "") or "aarch64" in (args.shape or "").lower():
+            arm = [i for i in exact if "aarch64" in (i.display_name or "").lower()]
+            if arm:
+                exact = arm
         if not exact:
             sample = ", ".join(i.display_name for i in images[:6])
             raise RuntimeError(
-                "找不到标准的 Canonical Ubuntu 24.04 镜像（已排除 Minimal/GPU 等变体）。"
-                "候选示例：{}".format(sample)
+                "找不到标准 {} {} 镜像（已排除 Minimal/GPU/cloud-init 变体）。"
+                "候选示例：{}".format(args.os or "Canonical Ubuntu", wanted, sample)
             )
         chosen = exact[0]  # list_images 已按 TIMECREATED 倒序，取最新的标准镜像
         image_id = chosen.id
         image_name = chosen.display_name
-        log("镜像：{}（操作系统 {} / 版本 {}）".format(
-            chosen.display_name,
-            chosen.operating_system,
-            chosen.operating_system_version,
-        ))
-        # 再校验一次，宁可失败也不要用错镜像
-        if not IMAGE_NAME_RE.match((chosen.display_name or "").strip()):
-            raise RuntimeError(
-                "镜像名校验未通过：{}（要求形如 Canonical-Ubuntu-24.04-aarch64-2026.11.05-0）".format(
-                    chosen.display_name
-                )
-            )
+        log("镜像选择：操作系统 {} / 版本 {}（与控制台选项一致）".format(
+            chosen.operating_system, chosen.operating_system_version))
+        log("API 构建名：{}（aarch64=ARM 架构，末尾日期=构建版本，不是系统变体）".format(
+            chosen.display_name))
+        # 最后一道安全校验：绝不能混入 Minimal/GPU 变体
+        if re.search(r"minimal|gpu|cloud-init", chosen.display_name or "", re.I):
+            raise RuntimeError("镜像含被排除的变体：{}".format(chosen.display_name))
 
     subnet_id = args.subnet_id
     if not subnet_id:
